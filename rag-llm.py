@@ -7,18 +7,12 @@ import time
 import warnings
 import logging
 import importlib
-import litellm
 from datasets import Dataset
 from ragas import evaluate
-from ragas.llms import llm_factory
-from google.api_core.exceptions import ResourceExhausted
-import vertexai
-from vertexai.generative_models import GenerativeModel
 
 from config import PROJECT_ID, REGION
 from db import get_connection, release_connection
-from embeddings import generate_embeddings
-from langchain_google_vertexai import VertexAIEmbeddings
+from embeddings import generate_query_embedding
 
 # -------------------------------------------------------
 # Logging Configuration
@@ -27,7 +21,6 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
-logging.getLogger("litellm").setLevel(logging.WARNING)
 
 # Reduce noisy warnings from dependencies
 warnings.filterwarnings(
@@ -37,92 +30,56 @@ warnings.filterwarnings(
 )
 
 # -------------------------------------------------------
-# Vertex AI Configuration
+# LLM Provider Configuration
 # -------------------------------------------------------
-config = {
-    "project_id": PROJECT_ID,
-    "location": REGION,
-    # Use a widely available model name by default; can be overridden via env
-    "chat_model_id": os.getenv("RAGAS_CHAT_MODEL_ID", "gemini-1.5-pro"),
-    "embedding_model_id": os.getenv("RAGAS_EMBED_MODEL_ID", "text-embedding-005"),
-}
+ACTIVE_LLM = os.getenv("activeLLM", "Vertex").strip().lower()
 
-# Set environment variables required by LiteLLM
-os.environ["GOOGLE_CLOUD_PROJECT"] = config["project_id"]
-os.environ["GOOGLE_CLOUD_REGION"] = config["location"]
-
-# Initialize Vertex AI (used by Gemini SDK below)
-vertexai.init(project=config["project_id"], location=config["location"])
-
-# -------------------------------------------------------
-# Model Auto-Selection (optional)
-# -------------------------------------------------------
-def _select_vertex_chat_model(candidates):
-    for model_id in candidates:
-        try:
-            litellm.completion(
-                model=f"vertex_ai/{model_id}",
-                messages=[{"role": "user", "content": "ping"}],
-                max_tokens=1,
-                temperature=0
-            )
-            logging.info("Using Vertex chat model: %s", model_id)
-            return model_id
-        except Exception as e:
-            logging.warning("Chat model not available: %s (%s)", model_id, str(e))
-            continue
-    raise RuntimeError(
-        "No accessible Vertex chat model found. "
-        "Set RAGAS_CHAT_MODEL_ID to a model you have access to."
+if ACTIVE_LLM in ("vertex", "vertexai"):
+    ACTIVE_LLM = "vertex"
+elif ACTIVE_LLM in ("openai",):
+    ACTIVE_LLM = "openai"
+else:
+    raise ValueError(
+        "Invalid activeLLM. Use 'OpenAI' or 'Vertex'. "
+        f"Got: {os.getenv('activeLLM')}"
     )
 
-def _select_vertex_embedding_model(candidates):
-    for model_id in candidates:
-        try:
-            litellm.embedding(
-                model=f"vertex_ai/{model_id}",
-                input=["ping"]
-            )
-            logging.info("Using Vertex embedding model: %s", model_id)
-            return model_id
-        except Exception as e:
-            logging.warning("Embedding model not available: %s (%s)", model_id, str(e))
-            continue
-    raise RuntimeError(
-        "No accessible Vertex embedding model found. "
-        "Set RAGAS_EMBED_MODEL_ID to a model you have access to."
+def _build_llm_and_embeddings():
+    if ACTIVE_LLM == "vertex":
+        import vertexai
+        from langchain_google_vertexai import ChatVertexAI, VertexAIEmbeddings
+
+        # Allow overriding via Vertex-specific envs (fallback to existing vars)
+        chat_model_id = os.getenv("VERTEX_CHAT_MODEL_ID", os.getenv("RAGAS_CHAT_MODEL_ID", "gemini-1.5-pro"))
+        embedding_model_id = os.getenv("VERTEX_EMBED_MODEL_ID", os.getenv("RAGAS_EMBED_MODEL_ID", "text-embedding-005"))
+
+        # Required for Vertex
+        os.environ["GOOGLE_CLOUD_PROJECT"] = PROJECT_ID
+        os.environ["GOOGLE_CLOUD_REGION"] = REGION
+        vertexai.init(project=PROJECT_ID, location=REGION)
+
+        chat_llm = ChatVertexAI(
+            model=chat_model_id,
+            temperature=0.2,
+            max_output_tokens=512
+        )
+        embeddings = VertexAIEmbeddings(model_name=embedding_model_id)
+        return chat_llm, embeddings
+
+    from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+    chat_model_id = os.getenv("OPENAI_CHAT_MODEL_ID", "gpt-4o-mini")
+    embedding_model_id = os.getenv("OPENAI_EMBED_MODEL_ID", "text-embedding-3-small")
+
+    chat_llm = ChatOpenAI(
+        model=chat_model_id,
+        temperature=0.2,
+        max_tokens=512
     )
+    embeddings = OpenAIEmbeddings(model=embedding_model_id)
+    return chat_llm, embeddings
 
-if os.getenv("RAGAS_AUTO_SELECT_MODELS", "1") == "1":
-    if "RAGAS_CHAT_MODEL_ID" not in os.environ:
-        config["chat_model_id"] = _select_vertex_chat_model([
-            "gemini-2.0-flash",
-            "gemini-2.0-pro",
-        ])
-    if "RAGAS_EMBED_MODEL_ID" not in os.environ:
-        config["embedding_model_id"] = _select_vertex_embedding_model([
-            "text-embedding-005",
-            "textembedding-gecko@003"
-        ])
-
-# Gemini model for answer generation (use the same model selected for eval)
-gemini = GenerativeModel(config["chat_model_id"])
-
-# -------------------------------------------------------
-# Create RAGAS Evaluation LLM
-# -------------------------------------------------------
-
-vertex_llm = llm_factory(
-    f"vertex_ai/{config['chat_model_id']}",
-    provider="litellm",
-    client=litellm.completion,
-    interface="modern"
-)
-
-# -------------------------------------------------------
-# Create RAGAS Embedding Model (LangChain wrapper)
-# -------------------------------------------------------
-vertex_embeddings = VertexAIEmbeddings(model_name=config["embedding_model_id"])
+chat_llm, embeddings_model = _build_llm_and_embeddings()
 
 # -------------------------------------------------------
 # Load RAGAS Metric Instances (avoid deprecated imports)
@@ -157,7 +114,7 @@ def retrieve_chunks(query: str, top_k: int = 3):
         cur = conn.cursor()
 
         logging.info("Generating embedding for query...")
-        query_embedding = generate_embeddings([query])[0]
+        query_embedding = generate_query_embedding(query, embeddings_model)
 
         logging.info("Executing similarity search in PGVector...")
 
@@ -186,12 +143,20 @@ def retrieve_chunks(query: str, top_k: int = 3):
         if conn:
             release_connection(conn)
 
+def _is_retryable_error(err: Exception) -> bool:
+    name = err.__class__.__name__.lower()
+    if "ratelimit" in name or "resourceexhausted" in name:
+        return True
+    if getattr(err, "status_code", None) == 429:
+        return True
+    return False
+
 def generate_answer(query: str):
     """
     Full RAG Pipeline:
     1. Retrieve chunks
     2. Build prompt safely
-    3. Call Gemini with retry mechanism
+    3. Call LLM with retry mechanism
     """
 
     logging.info("Starting RAG pipeline...")
@@ -230,25 +195,20 @@ def generate_answer(query: str):
     # Step 3: Retry mechanism
     for attempt in range(MAX_RETRIES):
         try:
-            logging.info(f"Calling Gemini (Attempt {attempt+1})...")
+            logging.info(f"Calling LLM (Attempt {attempt+1})...")
 
-            response = gemini.generate_content(
-                prompt,
-                generation_config={
-                    "temperature": 0.2,
-                    "max_output_tokens": 512
-                }
-            )
+            response = chat_llm.invoke(prompt)
 
-            logging.info("Gemini response received successfully.")
-            return response.text, context_chunks
-
-        except ResourceExhausted:
-            wait_time = 2 ** attempt
-            logging.warning(f"Rate limit hit (429). Retrying in {wait_time}s...")
-            time.sleep(wait_time)
+            logging.info("LLM response received successfully.")
+            return response.content, context_chunks
 
         except Exception as e:
+            if _is_retryable_error(e):
+                wait_time = 2 ** attempt
+                logging.warning(f"Rate limit hit. Retrying in {wait_time}s...")
+                time.sleep(wait_time)
+                continue
+
             logging.error(f"LLM error: {str(e)}")
             return "System error occurred while generating response.", []
 
@@ -287,8 +247,8 @@ def evaluate_rag(query, generated_answer, retrieved_contexts, ground_truth):
     result = evaluate(
         dataset,
         metrics=metrics,
-        llm=vertex_llm,
-        embeddings=vertex_embeddings
+        llm=chat_llm,
+        embeddings=embeddings_model
     )
 
     logging.info("RAGAS evaluation completed")

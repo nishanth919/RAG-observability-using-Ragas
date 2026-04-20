@@ -1,5 +1,9 @@
 streamlit 
 psycopg2-binary 
-sentence-transformers 
 PyMuPDF 
 google-cloud-aiplatform
+ragas
+langchain
+langchain-openai
+langchain-google-vertexai
+anthropic

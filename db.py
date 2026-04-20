@@ -1,5 +1,7 @@
 # db.py (Connection Pooling + Bulk Insert)
 
+import logging
+
 import psycopg2
 from psycopg2 import pool
 from psycopg2.extras import execute_values, Json
@@ -15,6 +17,7 @@ def release_connection(conn):
 
 def insert_embeddings(records):
     conn = get_connection()
+    logging.info("Inserting %s records into database...", len(records))
     cur = conn.cursor()
 
     # Convert metadata dict to Json adapter
